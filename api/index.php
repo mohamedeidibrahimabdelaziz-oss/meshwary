@@ -1,6 +1,9 @@
 <?php
 // index.php - المنصة المتكاملة (الواجهة الأمامية + لوحة التحكم الجديدة)
-session_start();
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+ini_set('session.use_strict_mode','1'); ini_set('session.cookie_httponly','1'); ini_set('session.cookie_samesite','Lax');
+session_set_cookie_params(['lifetime'=>0,'path'=>'/','secure'=>$isHttps,'httponly'=>true,'samesite'=>'Lax']);
+session_start(); if(empty($_SESSION['csrf_token'])) $_SESSION['csrf_token']=bin2hex(random_bytes(32));
 
 // ====== Railway / MySQL configuration ======
 function getDB() {
@@ -69,22 +72,53 @@ function installDatabase() {
             status ENUM('scheduled','completed','cancelled') DEFAULT 'scheduled'
         )",
         "CREATE TABLE IF NOT EXISTS site_settings (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            setting_key VARCHAR(100) UNIQUE,
-            setting_value TEXT
+            id INT AUTO_INCREMENT PRIMARY KEY, setting_key VARCHAR(100) UNIQUE, setting_value TEXT
+        )",
+        "CREATE TABLE IF NOT EXISTS events (
+            id INT AUTO_INCREMENT PRIMARY KEY,title VARCHAR(180) NOT NULL,description TEXT,governorate VARCHAR(100),location VARCHAR(180),starts_at DATETIME NOT NULL,ends_at DATETIME,capacity INT DEFAULT 0,created_by INT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,INDEX idx_events_start(starts_at)
+        )",
+        "CREATE TABLE IF NOT EXISTS attendance (
+            id INT AUTO_INCREMENT PRIMARY KEY,event_id INT NOT NULL,volunteer_id INT NOT NULL,checked_in_at DATETIME NULL,checked_out_at DATETIME NULL,hours DECIMAL(6,2) DEFAULT 0,status ENUM('registered','checked_in','completed','absent') DEFAULT 'registered',created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,UNIQUE KEY uq_event_volunteer(event_id,volunteer_id),INDEX idx_attendance_volunteer(volunteer_id)
+        )",
+        "CREATE TABLE IF NOT EXISTS training_modules (
+            id INT AUTO_INCREMENT PRIMARY KEY,title VARCHAR(180) NOT NULL,description TEXT,content_url VARCHAR(500),passing_score INT DEFAULT 70,is_published TINYINT(1) DEFAULT 1,created_by INT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )",
+        "CREATE TABLE IF NOT EXISTS training_enrollments (
+            id INT AUTO_INCREMENT PRIMARY KEY,module_id INT NOT NULL,volunteer_id INT NOT NULL,score INT DEFAULT 0,status ENUM('enrolled','completed') DEFAULT 'enrolled',completed_at DATETIME NULL,UNIQUE KEY uq_training_volunteer(module_id,volunteer_id)
+        )",
+        "CREATE TABLE IF NOT EXISTS notifications (
+            id INT AUTO_INCREMENT PRIMARY KEY,title VARCHAR(180) NOT NULL,body TEXT,audience VARCHAR(40) DEFAULT 'all',created_by INT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )"
     ];
     foreach ($tables as $sql) $conn->query($sql);
-    $hashed = password_hash('admin123', PASSWORD_DEFAULT);
-    $stmt = $conn->prepare("INSERT IGNORE INTO admins (username, password, full_name, role) VALUES (?, ?, ?, ?)");
-    $username = 'admin'; $fullName = 'المدير العام'; $role = 'super_admin';
-    $stmt->bind_param('ssss', $username, $hashed, $fullName, $role);
-    $stmt->execute();
-    $stmt->close();
+    $adminUser=getenv('INITIAL_ADMIN_USERNAME') ?: ''; $adminPass=getenv('INITIAL_ADMIN_PASSWORD') ?: '';
+    if($adminUser!=='' && strlen($adminPass)>=14 && (int)$conn->query("SELECT COUNT(*) c FROM admins")->fetch_assoc()['c']===0){
+        $hashed=password_hash($adminPass,PASSWORD_DEFAULT); $fullName='مدير المنصة'; $role='super_admin';
+        $stmt=$conn->prepare("INSERT INTO admins(username,password,full_name,role) VALUES(?,?,?,?)");
+        $stmt->bind_param('ssss',$adminUser,$hashed,$fullName,$role); $stmt->execute(); $stmt->close();
+    }
     $dirs = ['uploads', 'uploads/id_images', 'uploads/cv_files', 'exports'];
     foreach ($dirs as $dir) if (!is_dir($dir)) @mkdir($dir, 0775, true);
 }
 installDatabase();
+
+
+// ====== Security helpers ======
+function requireRole(array $roles=['super_admin','admin']) {
+ if(!isLoggedIn() || !in_array($_SESSION['admin_role']??'', $roles, true)){http_response_code(403);echo json_encode(['success'=>false,'error'=>'ليس لديك صلاحية']);exit;}
+}
+function privateUploadDir(){ $d=dirname(__DIR__).'/private_uploads'; if(!is_dir($d))mkdir($d,0770,true); return $d; }
+function savePrivateUpload(string $field,array $mimes,int $max,string $folder):string{
+ if(!isset($_FILES[$field])||$_FILES[$field]['error']!==UPLOAD_ERR_OK)throw new RuntimeException('تعذر رفع الملف');
+ $f=$_FILES[$field]; if($f['size']<1||$f['size']>$max)throw new RuntimeException('حجم الملف غير مسموح');
+ $mime=(new finfo(FILEINFO_MIME_TYPE))->file($f['tmp_name']);
+ if(!in_array($mime,$mimes,true))throw new RuntimeException('نوع الملف غير مسموح');
+ $exts=['image/jpeg'=>'jpg','image/png'=>'png','image/webp'=>'webp','application/pdf'=>'pdf','application/msword'=>'doc','application/vnd.openxmlformats-officedocument.wordprocessingml.document'=>'docx'];
+ if(!isset($exts[$mime]))throw new RuntimeException('صيغة الملف غير مدعومة');
+ $dir=privateUploadDir().'/'.$folder;if(!is_dir($dir))mkdir($dir,0770,true);
+ $name=bin2hex(random_bytes(20)).'.'.$exts[$mime];if(!move_uploaded_file($f['tmp_name'],$dir.'/'.$name))throw new RuntimeException('فشل حفظ الملف');
+ return $folder.'/'.$name;
+}
 
 // ====== دوال المساعدة ======
 function isLoggedIn() { return isset($_SESSION['admin_id']); }
@@ -138,83 +172,33 @@ function extractGender($national_id) {
 
 // ====== معالجة AJAX ======
 if (isset($_POST['action'])) {
-    header('Content-Type: application/json');
+    header('Content-Type: application/json; charset=utf-8');
+    $sent=$_SERVER['HTTP_X_CSRF_TOKEN']??($_POST['csrf_token']??'');
+    if(!hash_equals($_SESSION['csrf_token'],$sent)){http_response_code(419);echo json_encode(['success'=>false,'error'=>'انتهت صلاحية الطلب']);exit;}
     $conn = getDB();
     
-    // تسجيل متطوع
+    // تسجيل متطوع: تحقق من البيانات والملفات على الخادم
     if ($_POST['action'] == 'register') {
-        $full_name = $_POST['full_name'];
-        $national_id = $_POST['national_id'];
-        $phone = $_POST['phone'];
-        $motivation = $_POST['motivation'];
-        $volunteer_governorate = $_POST['volunteer_governorate'];
-        
-        $age = calculateAge($national_id);
-        if ($age < 17) {
-            echo json_encode(['success' => false, 'message' => 'عذراً، يجب أن يكون العمر 17 سنة فأكثر']);
-            exit;
-        }
-        
-        $check = $conn->query("SELECT id FROM volunteers WHERE national_id = '$national_id'");
-        if ($check->num_rows > 0) {
-            echo json_encode(['success' => false, 'message' => 'هذا الرقم القومي مسجل مسبقاً']);
-            exit;
-        }
-        
-        $dob = extractDOB($national_id);
-        $birth_governorate = extractGovernorate($national_id);
-        $tracking_code = generateTrackingCode();
-        
-        $id_image = $cv_file = '';
-        if (isset($_FILES['id_image']) && $_FILES['id_image']['error'] == 0) {
-            $ext = pathinfo($_FILES['id_image']['name'], PATHINFO_EXTENSION);
-            $id_image = 'uploads/id_images/' . time() . '_' . $national_id . '.' . $ext;
-            move_uploaded_file($_FILES['id_image']['tmp_name'], $id_image);
-        }
-        if (isset($_FILES['cv_file']) && $_FILES['cv_file']['error'] == 0) {
-            $ext = pathinfo($_FILES['cv_file']['name'], PATHINFO_EXTENSION);
-            $cv_file = 'uploads/cv_files/' . time() . '_' . $national_id . '.' . $ext;
-            move_uploaded_file($_FILES['cv_file']['tmp_name'], $cv_file);
-        }
-        
-        $stmt = $conn->prepare("INSERT INTO volunteers (full_name, national_id, dob, birth_governorate, volunteer_governorate, phone, motivation, id_image, cv_file, tracking_code) 
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-        $stmt->bind_param("ssssssssss", $full_name, $national_id, $dob, $birth_governorate, $volunteer_governorate, $phone, $motivation, $id_image, $cv_file, $tracking_code);
-        
-        if ($stmt->execute()) {
-            echo json_encode(['success' => true, 'id' => $conn->insert_id, 'tracking_code' => $tracking_code, 'national_id' => $national_id]);
-        } else {
-            echo json_encode(['success' => false, 'message' => 'خطأ: ' . $conn->error]);
-        }
-        $stmt->close();
-        exit;
+      try {
+        $name=trim($_POST['full_name']??'');$nid=preg_replace('/\\D+/','',$_POST['national_id']??'');$phone=trim($_POST['phone']??'');$mot=trim($_POST['motivation']??'');$gov=trim($_POST['volunteer_governorate']??'');
+        if(mb_strlen($name)<5||!preg_match('/^\\d{14}$/',$nid)||!preg_match('/^[0-9+()\\- ]{8,20}$/',$phone)||$gov==='')throw new RuntimeException('راجع الاسم والرقم القومي والهاتف والمحافظة');
+        $dob=extractDOB($nid);$dt=DateTime::createFromFormat('Y-m-d',(string)$dob);if(!$dt||$dt->format('Y-m-d')!==$dob||$dt>new DateTime('today'))throw new RuntimeException('الرقم القومي غير صحيح');
+        if(calculateAge($nid)<17)throw new RuntimeException('العمر المطلوب 17 سنة فأكثر');
+        $ck=$conn->prepare("SELECT id FROM volunteers WHERE national_id=?");$ck->bind_param('s',$nid);$ck->execute();if($ck->get_result()->num_rows)throw new RuntimeException('الرقم القومي مسجل مسبقاً');
+        $birth=extractGovernorate($nid);$tracking=generateTrackingCode();
+        $idFile=savePrivateUpload('id_image',['image/jpeg','image/png','image/webp'],5242880,'id_images');
+        $cvFile=savePrivateUpload('cv_file',['application/pdf','application/msword','application/vnd.openxmlformats-officedocument.wordprocessingml.document'],8388608,'cv_files');
+        $st=$conn->prepare("INSERT INTO volunteers(full_name,national_id,dob,birth_governorate,volunteer_governorate,phone,motivation,id_image,cv_file,tracking_code) VALUES(?,?,?,?,?,?,?,?,?,?)");
+        $st->bind_param('ssssssssss',$name,$nid,$dob,$birth,$gov,$phone,$mot,$idFile,$cvFile,$tracking);$st->execute();
+        echo json_encode(['success'=>true,'id'=>$conn->insert_id,'tracking_code'=>$tracking],JSON_UNESCAPED_UNICODE);
+      }catch(Throwable $e){http_response_code(422);echo json_encode(['success'=>false,'message'=>$e instanceof RuntimeException?$e->getMessage():'تعذر حفظ الطلب'],JSON_UNESCAPED_UNICODE);}
+      exit;
     }
     
-    // تتبع الطلب
+    // تتبع آمن: رقم التتبع فقط ولا يعرض بيانات حساسة
     if ($_POST['action'] == 'track') {
-        $search = $_POST['search'];
-        $stmt = $conn->prepare("SELECT * FROM volunteers WHERE national_id = ? OR phone = ? OR tracking_code = ? OR id = ?");
-        $stmt->bind_param("ssss", $search, $search, $search, $search);
-        $stmt->execute();
-        $result = $stmt->get_result();
-        if ($row = $result->fetch_assoc()) {
-            $status_text = ['new'=>'جديد','pending'=>'قيد الانتظار','interview'=>'مقابلة','accepted'=>'مقبول','rejected'=>'مرفوض'];
-            echo json_encode([
-                'found' => true, 'name' => $row['full_name'], 'national_id' => $row['national_id'],
-                'phone' => $row['phone'], 'status' => $status_text[$row['status']],
-                'status_raw' => $row['status'], 'tracking_code' => $row['tracking_code'],
-                'interview_date' => $row['interview_date'] ? date('Y-m-d H:i', strtotime($row['interview_date'])) : 'لم يحدد',
-                'notes' => $row['admin_notes'] ?: 'لا توجد ملاحظات',
-                'governorate' => $row['birth_governorate'],
-                'volunteer_governorate' => $row['volunteer_governorate'],
-                'dob' => $row['dob'],
-                'age' => calculateAge($row['national_id'])
-            ]);
-        } else {
-            echo json_encode(['found' => false]);
-        }
-        $stmt->close();
-        exit;
+      $search=trim($_POST['search']??'');$st=$conn->prepare("SELECT full_name,status,tracking_code,interview_date FROM volunteers WHERE tracking_code=? LIMIT 1");$st->bind_param('s',$search);$st->execute();
+      if($row=$st->get_result()->fetch_assoc()){$labels=['new'=>'جديد','pending'=>'قيد الانتظار','interview'=>'تم تحديد مقابلة','accepted'=>'مقبول','rejected'=>'غير مقبول'];echo json_encode(['found'=>true,'name'=>mb_substr($row['full_name'],0,1).'***','status'=>$labels[$row['status']]??'قيد المراجعة','status_raw'=>$row['status'],'tracking_code'=>$row['tracking_code'],'interview_date'=>$row['interview_date']?date('Y-m-d H:i',strtotime($row['interview_date'])):'لم يحدد'],JSON_UNESCAPED_UNICODE);}else echo json_encode(['found'=>false]);exit;
     }
     
     // AI Chat
@@ -240,17 +224,51 @@ if (isset($_POST['action'])) {
         exit;
     }
     
+    if($_POST['action']==='get_volunteer_detail'){
+      requireRole(['super_admin','admin','ambassador','viewer']);$id=(int)($_POST['id']??0);$st=$conn->prepare("SELECT * FROM volunteers WHERE id=?");$st->bind_param('i',$id);$st->execute();$row=$st->get_result()->fetch_assoc();
+      if($row){$row['age']=calculateAge($row['national_id']);$row['gender']=extractGender($row['national_id']);echo json_encode(['success'=>true,'data'=>$row],JSON_UNESCAPED_UNICODE);}else echo json_encode(['success'=>false]);exit;
+    }
+    if($_POST['action']==='get_events'){
+      $rs=$conn->query("SELECT e.*,(SELECT COUNT(*) FROM attendance a WHERE a.event_id=e.id) attendee_count FROM events e ORDER BY e.starts_at DESC LIMIT 100");echo json_encode($rs->fetch_all(MYSQLI_ASSOC),JSON_UNESCAPED_UNICODE);exit;
+    }
+    if($_POST['action']==='create_event'){
+      requireRole(['super_admin','admin']);$title=trim($_POST['title']??'');$desc=trim($_POST['description']??'');$gov=trim($_POST['governorate']??'');$loc=trim($_POST['location']??'');$start=trim($_POST['starts_at']??'');$end=trim($_POST['ends_at']??'');$cap=max(0,(int)($_POST['capacity']??0));
+      if($title===''||$start===''){echo json_encode(['success'=>false,'message'=>'اسم الفعالية وتاريخها مطلوبان']);exit;}
+      $admin=(int)$_SESSION['admin_id'];$st=$conn->prepare("INSERT INTO events(title,description,governorate,location,starts_at,ends_at,capacity,created_by) VALUES(?,?,?,?,?,?,?,?)");$st->bind_param('ssssssii',$title,$desc,$gov,$loc,$start,$end,$cap,$admin);$st->execute();echo json_encode(['success'=>true]);exit;
+    }
+    if($_POST['action']==='check_in'||$_POST['action']==='check_out'){
+      requireRole(['super_admin','admin','ambassador']);$event=(int)($_POST['event_id']??0);$code=trim($_POST['tracking_code']??'');$st=$conn->prepare("SELECT id FROM volunteers WHERE tracking_code=? AND status='accepted'");$st->bind_param('s',$code);$st->execute();$vol=$st->get_result()->fetch_assoc();
+      if(!$vol||!$event){echo json_encode(['success'=>false,'message'=>'رقم التتبع أو الفعالية غير صحيح']);exit;}$vid=(int)$vol['id'];
+      if($_POST['action']==='check_in'){$st=$conn->prepare("INSERT INTO attendance(event_id,volunteer_id,checked_in_at,status) VALUES(?,?,NOW(),'checked_in') ON DUPLICATE KEY UPDATE checked_in_at=IF(status='completed',checked_in_at,NOW()),status=IF(status='completed',status,'checked_in')");$st->bind_param('ii',$event,$vid);$st->execute();echo json_encode(['success'=>true,'message'=>'تم تسجيل الحضور']);}
+      else{$st=$conn->prepare("UPDATE attendance SET checked_out_at=NOW(),hours=ROUND(TIMESTAMPDIFF(MINUTE,checked_in_at,NOW())/60,2),status='completed' WHERE event_id=? AND volunteer_id=? AND status='checked_in'");$st->bind_param('ii',$event,$vid);$st->execute();echo json_encode(['success'=>$st->affected_rows>0,'message'=>$st->affected_rows?'تم تسجيل الانصراف وحساب الساعات':'لا يوجد حضور مفتوح']);}exit;
+    }
+    if($_POST['action']==='get_attendance'){
+      $event=(int)($_POST['event_id']??0);$st=$conn->prepare("SELECT a.*,v.full_name,e.title event_title FROM attendance a JOIN volunteers v ON v.id=a.volunteer_id JOIN events e ON e.id=a.event_id WHERE (?=0 OR a.event_id=?) ORDER BY a.created_at DESC LIMIT 500");$st->bind_param('ii',$event,$event);$st->execute();echo json_encode($st->get_result()->fetch_all(MYSQLI_ASSOC),JSON_UNESCAPED_UNICODE);exit;
+    }
+    if($_POST['action']==='get_trainings'){
+      $rs=$conn->query("SELECT t.*,(SELECT COUNT(*) FROM training_enrollments x WHERE x.module_id=t.id) enrolled_count FROM training_modules t ORDER BY t.created_at DESC");echo json_encode($rs->fetch_all(MYSQLI_ASSOC),JSON_UNESCAPED_UNICODE);exit;
+    }
+    if($_POST['action']==='create_training'){
+      requireRole(['super_admin','admin']);$title=trim($_POST['title']??'');$desc=trim($_POST['description']??'');$url=trim($_POST['content_url']??'');$score=max(0,min(100,(int)($_POST['passing_score']??70)));if($title===''){echo json_encode(['success'=>false,'message'=>'عنوان التدريب مطلوب']);exit;}
+      $admin=(int)$_SESSION['admin_id'];$st=$conn->prepare("INSERT INTO training_modules(title,description,content_url,passing_score,created_by) VALUES(?,?,?,?,?)");$st->bind_param('sssii',$title,$desc,$url,$score,$admin);$st->execute();echo json_encode(['success'=>true]);exit;
+    }
+    if($_POST['action']==='create_notification'){
+      requireRole(['super_admin','admin']);$title=trim($_POST['title']??'');$body=trim($_POST['body']??'');$aud=trim($_POST['audience']??'all');if($title===''){echo json_encode(['success'=>false,'message'=>'عنوان الإعلان مطلوب']);exit;}$admin=(int)$_SESSION['admin_id'];$st=$conn->prepare("INSERT INTO notifications(title,body,audience,created_by) VALUES(?,?,?,?)");$st->bind_param('sssi',$title,$body,$aud,$admin);$st->execute();echo json_encode(['success'=>true]);exit;
+    }
+    if($_POST['action']==='get_notifications'){
+      $rs=$conn->query("SELECT id,title,body,audience,created_at FROM notifications ORDER BY created_at DESC LIMIT 50");echo json_encode($rs->fetch_all(MYSQLI_ASSOC),JSON_UNESCAPED_UNICODE);exit;
+    }
+    
     // جلب المتطوعين
     if ($_POST['action'] == 'get_volunteers') {
         $status = $_POST['status'] ?? '';
         $gov = $_POST['governorate'] ?? '';
         $search = $_POST['search'] ?? '';
-        $sql = "SELECT * FROM volunteers WHERE 1=1";
-        if ($status) $sql .= " AND status = '$status'";
-        if ($gov) $sql .= " AND volunteer_governorate = '$gov'";
-        if ($search) $sql .= " AND (full_name LIKE '%$search%' OR national_id LIKE '%$search%' OR phone LIKE '%$search%' OR tracking_code LIKE '%$search%')";
-        $sql .= " ORDER BY created_at DESC";
-        $result = $conn->query($sql);
+        $sql="SELECT id,full_name,national_id,phone,volunteer_governorate,status,tracking_code,created_at FROM volunteers WHERE 1=1";$types='';$params=[];
+        if($status&&in_array($status,['new','pending','interview','accepted','rejected'],true)){$sql.=" AND status=?";$types.='s';$params[]=$status;}
+        if($gov){$sql.=" AND volunteer_governorate=?";$types.='s';$params[]=$gov;}
+        if($search){$sql.=" AND (full_name LIKE ? OR national_id LIKE ? OR phone LIKE ? OR tracking_code LIKE ?)";$types.='ssss';$like='%'.$search.'%';array_push($params,$like,$like,$like,$like);}
+        $sql.=" ORDER BY created_at DESC LIMIT 500";$st=$conn->prepare($sql);if($types!=='')$st->bind_param($types,...$params);$st->execute();$result=$st->get_result();
         $data = [];
         while ($row = $result->fetch_assoc()) {
             $row['age'] = calculateAge($row['national_id']);
@@ -283,9 +301,8 @@ if (isset($_POST['action'])) {
     
     // تحديث الحالة
     if ($_POST['action'] == 'update_status') {
-        $id = $_POST['id']; $status = $_POST['status']; $notes = $_POST['notes'] ?? '';
-        $conn->query("UPDATE volunteers SET status = '$status', admin_notes = '$notes' WHERE id = $id");
-        $conn->query("INSERT INTO activity_log (admin_id, action, details) VALUES ({$_SESSION['admin_id']}, 'تحديث حالة', 'ID: $id -> $status')");
+        requireRole(['super_admin','admin']);$id=(int)($_POST['id']??0);$status=$_POST['status']??'';$notes=trim($_POST['notes']??'');if(!in_array($status,['new','pending','interview','accepted','rejected'],true)){echo json_encode(['success'=>false]);exit;}
+        $st=$conn->prepare("UPDATE volunteers SET status=?,admin_notes=? WHERE id=?");$st->bind_param('ssi',$status,$notes,$id);$st->execute();$admin=(int)$_SESSION['admin_id'];$details="Volunteer #$id status=$status";$log=$conn->prepare("INSERT INTO activity_log(admin_id,action,details) VALUES(?,'تحديث حالة',?)");$log->bind_param('is',$admin,$details);$log->execute();
         echo json_encode(['success' => true]);
         exit;
     }
@@ -424,7 +441,8 @@ if (isset($_POST['login'])) {
     $stmt->bind_param("s", $_POST['username']);
     $stmt->execute();
     if ($row = $stmt->get_result()->fetch_assoc()) {
-        if (password_verify($_POST['password'], $row['password'])) {
+        if (password_verify($_POST['password'], $row['password']) && !($row['username']==='admin' && password_verify('admin123',$row['password']))) {
+            session_regenerate_id(true); $_SESSION['csrf_token']=bin2hex(random_bytes(32));
             $_SESSION['admin_id'] = $row['id'];
             $_SESSION['admin_username'] = $row['username'];
             $_SESSION['admin_role'] = $row['role'];
@@ -435,7 +453,14 @@ if (isset($_POST['login'])) {
     $login_error = 'بيانات غير صحيحة';
 }
 
-if (isset($_GET['logout'])) { session_destroy(); header('Location: ' . $_SERVER['PHP_SELF']); exit; }
+if(isset($_GET['logout'])&&hash_equals($_SESSION['csrf_token'],$_GET['token']??'')){$_SESSION=[];session_destroy();header('Location: '.$_SERVER['PHP_SELF']);exit;}
+
+if(isset($_GET['download'])){
+ if(!isLoggedIn()||!in_array($_SESSION['admin_role']??'', ['super_admin','admin'],true)){http_response_code(403);exit('غير مصرح');}
+ $key=(string)$_GET['download'];if(!preg_match('#^(id_images|cv_files)/[a-f0-9]{40}\\.(jpg|png|webp|pdf|doc|docx)$#',$key)){http_response_code(404);exit;}
+ $path=privateUploadDir().'/'.$key;if(!is_file($path)){http_response_code(404);exit;}
+ $mime=(new finfo(FILEINFO_MIME_TYPE))->file($path)?:'application/octet-stream';header('Content-Type: '.$mime);header('X-Content-Type-Options: nosniff');header('Content-Disposition: attachment; filename="'.basename($path).'"');header('Content-Length: '.filesize($path));readfile($path);exit;
+}
 
 // ====== عرض صفحة تسجيل الدخول ======
 if (isset($_GET['admin']) && !isLoggedIn()) {
@@ -467,7 +492,7 @@ input:focus{border-color:#0284c7;outline:none;box-shadow:0 0 0 3px rgba(2,132,19
     <h2>لوحة التحكم</h2>
     <p>مشواري - إدارة المتطوعين</p>
     <?php if (isset($login_error)) echo "<div class='error'><i class='fas fa-exclamation-circle'></i> $login_error</div>"; ?>
-    <form method="POST">
+    <form method="POST"><input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'],ENT_QUOTES,'UTF-8') ?>">
         <input type="text" name="username" placeholder="اسم المستخدم" required>
         <div style="position:relative;">
             <input type="password" name="password" id="password" placeholder="كلمة المرور" required>
@@ -475,7 +500,7 @@ input:focus{border-color:#0284c7;outline:none;box-shadow:0 0 0 3px rgba(2,132,19
         </div>
         <button type="submit" name="login" class="btn"><i class="fas fa-sign-in-alt"></i> تسجيل الدخول</button>
     </form>
-    <div style="text-align:center;margin-top:15px;color:#94a3b8;font-size:13px;">admin / admin123</div>
+    <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token'],ENT_QUOTES,'UTF-8') ?>">
 </div>
 <script>
 function togglePassword() {
@@ -639,6 +664,18 @@ function togglePassword() {
             .toolbar{flex-direction:column;align-items:stretch;}
             .welcome-hero{flex-direction:column;text-align:center;}
         }
+
+:root{--navy:#12384b;--brand:#164258;--teal:#0e8a83;--orange:#ee5825;--cream:#fdf8ee;--line:#e4edf0}
+body{background:radial-gradient(circle at 10% 0%,#e2f1f1 0,transparent 28%),#f4f7f8;padding:clamp(8px,2vw,24px);color:#173042}
+.app{max-width:1480px}.top-bar{position:sticky;top:8px;z-index:50;border:1px solid #dce8eb;box-shadow:0 12px 36px rgba(18,56,75,.08)}
+.logo h1{color:var(--brand)}.logo span{background:var(--orange)}.btn{background:var(--brand);border-radius:12px}.btn-orange{background:var(--orange)}.btn-green{background:var(--teal)}
+.welcome-hero{background:linear-gradient(115deg,#12384b,#164258 58%,#237b79);border-radius:24px;padding:clamp(22px,4vw,42px);min-height:155px;box-shadow:0 18px 38px rgba(18,56,75,.15)}
+.guide-panel,.form-card,.track-card,.table-container,.stat-card,.service-card{border:1px solid var(--line);box-shadow:0 10px 28px rgba(18,56,75,.055);border-radius:20px}
+.stats-grid{gap:14px}.stat-card{padding:20px}.stat-card .number{color:var(--brand);font-size:30px}
+.toolbar{border-radius:18px;border-color:var(--line)}.table-container{overflow:hidden}.table-scroll{max-height:520px}th{background:#edf4f5;color:var(--brand)}tr:hover{background:#f4faf9}
+.services-panel{margin-top:22px}.services-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}.services-heading h2{color:var(--brand);font-size:23px}.services-heading p{color:#6c7f8b;font-size:13px}.services-chip{background:#e2f1ef;color:#126c68;padding:7px 13px;border-radius:30px;font-size:12px;font-weight:800}
+.services-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.service-card{background:#fff;padding:clamp(16px,2vw,24px);min-width:0}.service-card h3{color:var(--brand);margin-bottom:14px;display:flex;gap:9px;align-items:center}.service-card h3 i{color:var(--orange)}.service-form{display:grid;gap:10px}.service-form .btn{justify-content:center}.events-list{display:grid;gap:8px;margin-top:14px}.event-row{padding:11px 13px;border:1px solid var(--line);border-radius:12px;background:#fbfdfd;display:flex;justify-content:space-between;gap:10px;align-items:center}.event-row strong{color:var(--brand)}.event-row small{display:block;color:#6c7f8b;margin-top:4px}
+@media(max-width:760px){.services-grid{grid-template-columns:1fr}.services-heading{align-items:flex-start;flex-direction:column}.top-bar{position:static}}
     </style>
 </head>
 <body>
@@ -656,7 +693,7 @@ function togglePassword() {
             <button class="btn btn-sm btn-orange" onclick="showSection('track')"><i class="fas fa-search"></i> تتبع</button>
             <?php if (isLoggedIn()): ?>
                 <button class="btn btn-sm" onclick="showSection('admin')"><i class="fas fa-user-cog"></i> لوحة التحكم</button>
-                <a href="?logout=1" class="btn btn-sm btn-red"><i class="fas fa-sign-out-alt"></i> خروج</a>
+                <a href="?logout=1&token=<?= urlencode($_SESSION['csrf_token']) ?>" class="btn btn-sm btn-red"><i class="fas fa-sign-out-alt"></i> خروج</a>
             <?php else: ?>
                 <a href="?admin=true" class="btn btn-sm"><i class="fas fa-lock"></i> دخول</a>
             <?php endif; ?>
@@ -733,9 +770,9 @@ function togglePassword() {
     <div id="section-track" class="section">
         <div class="track-card">
             <h4><i class="fas fa-search" style="color:#0284c7;"></i> تتبع طلبك</h4>
-            <p class="text-muted">أدخل رقم التتبع أو الرقم القومي أو رقم الجوال</p>
+            <p class="text-muted">أدخل رقم التتبع الموجود في رسالة تأكيد التسجيل</p>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
-                <input type="text" id="trackInput" placeholder="رقم التتبع / البطاقة / الجوال" style="flex:1;">
+                <input type="text" id="trackInput" placeholder="رقم التتبع MW-..." style="flex:1;">
                 <button class="btn" id="trackBtn"><i class="fas fa-arrow-left"></i> بحث</button>
             </div>
             <div id="trackResult" class="result-box"></div>
@@ -831,6 +868,27 @@ function togglePassword() {
                     </tbody>
                 </table>
             </div>
+        </div>
+        <div class="services-panel">
+          <div class="services-heading"><div><h2>الخدمات الرقمية</h2><p>إدارة الفعاليات والحضور والتدريب والإعلانات</p></div><span class="services-chip">لوحة تشغيل البرنامج</span></div>
+          <div class="services-grid">
+            <section class="service-card"><h3><i class="fas fa-calendar-alt"></i> إنشاء فعالية</h3><form id="eventForm" class="service-form">
+              <input name="title" placeholder="اسم الفعالية" required><textarea name="description" placeholder="وصف مختصر"></textarea>
+              <div class="row2"><input name="governorate" placeholder="المحافظة"><input name="location" placeholder="المكان"></div>
+              <div class="row2"><label>البداية<input name="starts_at" type="datetime-local" required></label><label>النهاية<input name="ends_at" type="datetime-local"></label></div>
+              <input name="capacity" type="number" min="0" placeholder="السعة"><button class="btn btn-green">حفظ الفعالية</button>
+            </form><div id="eventsList" class="events-list"></div></section>
+            <section class="service-card"><h3><i class="fas fa-qrcode"></i> الحضور والانصراف</h3><form id="attendanceForm" class="service-form">
+              <select name="event_id" id="attendanceEvent" required><option value="">اختر الفعالية</option></select><input name="tracking_code" placeholder="رقم تتبع المتطوع المقبول" required>
+              <div class="row2"><button class="btn btn-green" type="button" id="checkInBtn">تسجيل حضور</button><button class="btn btn-orange" type="button" id="checkOutBtn">تسجيل انصراف</button></div>
+            </form><div id="attendanceResult" class="result-box"></div><div id="attendanceList" class="events-list"></div></section>
+            <section class="service-card"><h3><i class="fas fa-graduation-cap"></i> مكتبة التدريب</h3><form id="trainingForm" class="service-form">
+              <input name="title" placeholder="عنوان المادة التدريبية" required><textarea name="description" placeholder="وصف التدريب"></textarea><input name="content_url" type="url" placeholder="رابط المحتوى"><input name="passing_score" type="number" min="0" max="100" value="70"><button class="btn">إضافة مادة</button>
+            </form><div id="trainingList" class="events-list"></div></section>
+            <section class="service-card"><h3><i class="fas fa-bullhorn"></i> الإعلانات</h3><form id="notificationForm" class="service-form">
+              <input name="title" placeholder="عنوان الإعلان" required><textarea name="body" placeholder="نص الإعلان" required></textarea><select name="audience"><option value="all">الجميع</option><option value="volunteers">المتطوعون</option><option value="ambassadors">السفراء</option><option value="trainers">المدربون</option></select><button class="btn btn-orange">نشر الإعلان</button>
+            </form><div id="notificationsList" class="events-list"></div></section>
+          </div>
         </div>
     </div>
     <?php endif; ?>
@@ -934,6 +992,10 @@ function togglePassword() {
 </div>
 
 <script>
+const csrfToken=<?= json_encode($_SESSION['csrf_token']) ?>;
+const baseFetch=window.fetch.bind(window);
+window.fetch=(url,opts={})=>{const h=new Headers(opts.headers||{});h.set('X-CSRF-Token',csrfToken);return baseFetch(url,{...opts,headers:h});};
+function escapeHTML(v){return String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
 // ====== بيانات الدليل ======
 const steps = [
     { title: '🎯 الهوية والهدف', content: `<div class="alert-box">⚠️ مسودة تنظيمية مقترحة</div><p><strong>فكرة الدور:</strong> متطوعو مشواري ركيزة ميدانية لدعم الورش تحت إشراف السفير.</p><div class="card-grid"><div class="card-mini"><h5>🎯 الهدف العام</h5><p style="font-size:12px;">دور تنظيمي وتيسيري مساند.</p></div><div class="card-mini"><h5>👥 الفئة المستهدفة</h5><p style="font-size:12px;">شباب طموح مستوفٍ للشروط.</p></div></div>` },
@@ -1066,14 +1128,10 @@ document.getElementById('trackBtn').addEventListener('click', function() {
             result.innerHTML = `
                 <div style="display:grid;gap:6px;">
                     <div class="result-item"><span class="label">👤 الاسم</span><span class="value">${data.name}</span></div>
-                    <div class="result-item"><span class="label">🪪 الرقم القومي</span><span class="value">${data.national_id}</span></div>
-                    <div class="result-item"><span class="label">📱 الجوال</span><span class="value">${data.phone}</span></div>
-                    <div class="result-item"><span class="label">📍 محافظة الميلاد</span><span class="value">${data.governorate || 'غير معروف'}</span></div>
-                    <div class="result-item"><span class="label">📍 محافظة التطوع</span><span class="value">${data.volunteer_governorate || 'غير محدد'}</span></div>
-                    <div class="result-item"><span class="label">🎂 العمر</span><span class="value">${data.age || 'غير محدد'} سنة</span></div>
-                    <div class="result-item"><span class="label">📌 الحالة</span><span class="value"><span class="badge badge-${data.status_raw}">${data.status}</span></span></div>
-                    <div class="result-item"><span class="label">📅 موعد المقابلة</span><span class="value">${data.interview_date}</span></div>
-                    <div class="result-item"><span class="label">📝 ملاحظات</span><span class="value">${data.notes}</span></div>
+                    <div class="result-item"><span class="label">👤 مقدم الطلب</span><span class="value">${escapeHTML(data.name)}</span></div>
+                    <div class="result-item"><span class="label">📌 الحالة</span><span class="value"><span class="badge badge-${escapeHTML(data.status_raw)}">${escapeHTML(data.status)}</span></span></div>
+                    <div class="result-item"><span class="label">📅 موعد المقابلة</span><span class="value">${escapeHTML(data.interview_date)}</span></div>
+                    <div class="result-item"><span class="label">🔖 رقم التتبع</span><span class="value">${escapeHTML(data.tracking_code)}</span></div>
                 </div>
             `;
         } else {
@@ -1127,11 +1185,11 @@ function loadVolunteers() {
         tbody.innerHTML = data.map((v,i) => `
             <tr>
                 <td>${i+1}</td>
-                <td><strong>${v.full_name}</strong></td>
-                <td><span style="color:#0284c7;font-weight:700;">${v.tracking_code || 'N/A'}</span></td>
+                <td><strong>${escapeHTML(v.full_name)}</strong></td>
+                <td><span style="color:#0284c7;font-weight:700;">${escapeHTML(v.tracking_code || 'N/A')}</span></td>
                 <td>${v.national_id}</td>
-                <td>${v.phone}</td>
-                <td>${v.volunteer_governorate || 'غير محدد'}</td>
+                <td>${escapeHTML(v.phone)}</td>
+                <td>${escapeHTML(v.volunteer_governorate || 'غير محدد')}</td>
                 <td>${v.age || '?'} سنة</td>
                 <td><span style="color:${v.gender === 'ذكر' ? '#0284c7' : '#ec4899'}">${v.gender || 'غير محدد'}</span></td>
                 <td><span class="status-badge ${classMap[v.status] || 'new'}">${statusMap[v.status] || v.status}</span></td>
@@ -1174,13 +1232,14 @@ function filterBy(status) {
 function showDetails(id) {
     currentVolunteerId = id;
     const formData = new FormData();
-    formData.append('action', 'track');
-    formData.append('search', id);
+    formData.append('action','get_volunteer_detail');
+    formData.append('id',id);
     
     fetch(window.location.href, { method: 'POST', body: formData })
     .then(r => r.json())
     .then(data => {
-        if (!data.found) return;
+        if (!data.success || !data.data) return;
+        data={...data,...data.data,name:data.data.full_name,status_raw:data.data.status};
         document.getElementById('modalContent').innerHTML = `
             <div class="modal-header">
                 <h3><i class="fas fa-user-circle" style="color:#0284c7;"></i> تفاصيل المتقدم</h3>
@@ -1199,8 +1258,8 @@ function showDetails(id) {
                 <div class="result-item"><span class="label">📝 ملاحظات</span><span class="value">${data.notes}</span></div>
             </div>
             <div class="flex mt-2">
-                ${data.id_image ? `<a href="${data.id_image}" target="_blank" class="btn btn-sm btn-outline"><i class="fas fa-image"></i> البطاقة</a>` : ''}
-                ${data.cv_file ? `<a href="${data.cv_file}" target="_blank" class="btn btn-sm btn-outline"><i class="fas fa-file-pdf"></i> السيرة</a>` : ''}
+                ${data.id_image ? `<a href="?download=${encodeURIComponent(data.id_image)}" class="btn btn-sm btn-outline"><i class="fas fa-image"></i> البطاقة</a>` : ''}
+                ${data.cv_file ? `<a href="?download=${encodeURIComponent(data.cv_file)}" class="btn btn-sm btn-outline"><i class="fas fa-file-pdf"></i> السيرة</a>` : ''}
             </div>
             <div class="flex mt-2">
                 <select id="statusSelect" style="padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;">
@@ -1446,6 +1505,20 @@ function sendChat() {
     });
 }
 
+async function servicePost(action,fields={}){const fd=new FormData();fd.append('action',action);Object.entries(fields).forEach(([k,v])=>fd.append(k,v??''));const r=await fetch(location.href,{method:'POST',body:fd});return r.json();}
+function loadDigitalServices(){
+ servicePost('get_events').then(items=>{const list=document.getElementById('eventsList'),sel=document.getElementById('attendanceEvent');if(!list||!sel)return;list.innerHTML=items.length?items.map(e=>`<div class="event-row"><div><strong>${escapeHTML(e.title)}</strong><small>${escapeHTML(e.governorate||'')} · ${escapeHTML(e.location||'')} · ${escapeHTML(e.starts_at)}</small></div><span class="services-chip">${e.attendee_count} مشارك</span></div>`).join(''):'<p class="text-muted">لا توجد فعاليات بعد.</p>';sel.innerHTML='<option value="">اختر الفعالية</option>'+items.map(e=>`<option value="${e.id}">${escapeHTML(e.title)}</option>`).join('');});
+ servicePost('get_trainings').then(items=>{const el=document.getElementById('trainingList');if(el)el.innerHTML=items.length?items.map(t=>`<div class="event-row"><div><strong>${escapeHTML(t.title)}</strong><small>${escapeHTML(t.description||'')}</small></div><span class="services-chip">${t.enrolled_count} مسجل</span></div>`).join(''):'<p class="text-muted">لا توجد مواد تدريبية.</p>';});
+ servicePost('get_notifications').then(items=>{const el=document.getElementById('notificationsList');if(el)el.innerHTML=items.length?items.map(n=>`<div class="event-row"><div><strong>${escapeHTML(n.title)}</strong><small>${escapeHTML(n.body||'')}</small></div></div>`).join(''):'<p class="text-muted">لا توجد إعلانات.</p>';});
+}
+function loadAttendance(){const event_id=document.getElementById('attendanceEvent')?.value||'';servicePost('get_attendance',{event_id}).then(items=>{const el=document.getElementById('attendanceList');if(el)el.innerHTML=items.length?items.map(a=>`<div class="event-row"><div><strong>${escapeHTML(a.full_name)}</strong><small>${escapeHTML(a.status)} · ${escapeHTML(a.checked_in_at||'لم يحضر')}</small></div><span class="services-chip">${a.hours} ساعة</span></div>`).join(''):'<p class="text-muted">لا توجد سجلات حضور.</p>';});}
+document.getElementById('eventForm')?.addEventListener('submit',async e=>{e.preventDefault();const r=await servicePost('create_event',Object.fromEntries(new FormData(e.target).entries()));alert(r.success?'تم إنشاء الفعالية':(r.message||'تعذر الحفظ'));if(r.success){e.target.reset();loadDigitalServices();}});
+document.getElementById('trainingForm')?.addEventListener('submit',async e=>{e.preventDefault();const r=await servicePost('create_training',Object.fromEntries(new FormData(e.target).entries()));alert(r.success?'تمت إضافة المادة':(r.message||'تعذر الحفظ'));if(r.success){e.target.reset();loadDigitalServices();}});
+document.getElementById('notificationForm')?.addEventListener('submit',async e=>{e.preventDefault();const r=await servicePost('create_notification',Object.fromEntries(new FormData(e.target).entries()));alert(r.success?'تم نشر الإعلان':(r.message||'تعذر النشر'));if(r.success){e.target.reset();loadDigitalServices();}});
+document.getElementById('attendanceEvent')?.addEventListener('change',loadAttendance);
+document.getElementById('checkInBtn')?.addEventListener('click',async()=>{const d=Object.fromEntries(new FormData(document.getElementById('attendanceForm')).entries());const r=await servicePost('check_in',d);const el=document.getElementById('attendanceResult');el.style.display='block';el.textContent=r.message||'تم';loadAttendance();});
+document.getElementById('checkOutBtn')?.addEventListener('click',async()=>{const d=Object.fromEntries(new FormData(document.getElementById('attendanceForm')).entries());const r=await servicePost('check_out',d);const el=document.getElementById('attendanceResult');el.style.display='block';el.textContent=r.message||'تم';loadAttendance();});
+
 // ====== إغلاق المودال ======
 function closeModal(id) {
     document.getElementById(id || 'detailModal').style.display = 'none';
@@ -1459,6 +1532,7 @@ renderGuide();
 <?php if (isLoggedIn()): ?>
 loadStats();
 loadVolunteers();
+loadDigitalServices();
 <?php endif; ?>
 </script>
 </body>
