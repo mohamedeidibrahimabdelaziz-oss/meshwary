@@ -9,8 +9,8 @@ RUN apt-get update \
 
 WORKDIR /var/www/html
 COPY api/ /var/www/html/
-RUN rm -f /etc/nginx/sites-enabled/default
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+RUN rm -f /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*
+COPY nginx.conf /etc/nginx/conf.d/mesh.conf
 RUN php -l /var/www/html/index.php \
     && nginx -t \
     && mkdir -p /var/www/private_uploads \
