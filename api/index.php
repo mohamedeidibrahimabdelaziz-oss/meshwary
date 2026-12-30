@@ -369,12 +369,11 @@ if (isset($_POST['action'])) {
                 $count = 0;
                 while (($row = fgetcsv($handle)) !== FALSE) {
                     if (count($row) >= 3) {
-                        $username = $row[0];
-                        $password = password_hash($row[1], PASSWORD_DEFAULT);
-                        $full_name = $row[2] ?? $username;
-                        $role = (isset($row[3]) && in_array($row[3], ['admin', 'viewer', 'ambassador'])) ? $row[3] : 'viewer';
-                        $conn->query("INSERT IGNORE INTO admins (username, password, full_name, role) VALUES ('$username', '$password', '$full_name', '$role')");
-                        $count++;
+                        $username=trim($row[0]);$plain=(string)$row[1];$password=password_hash($plain,PASSWORD_DEFAULT);$full_name=trim($row[2]??$username);
+                        $role=(isset($row[3])&&in_array($row[3],['admin','viewer','ambassador'],true))?$row[3]:'viewer';
+                        if(!preg_match('/^[a-zA-Z0-9_.-]{4,40}$/',$username)||strlen($plain)<12)continue;
+                        $ins=$conn->prepare("INSERT IGNORE INTO admins(username,password,full_name,role) VALUES(?,?,?,?)");$ins->bind_param('ssss',$username,$password,$full_name,$role);$ins->execute();
+                        if($ins->affected_rows>0)$count++;
                     }
                 }
                 fclose($handle);
@@ -1248,16 +1247,16 @@ function showDetails(id) {
                 <button class="close" onclick="closeModal()">&times;</button>
             </div>
             <div style="display:grid;gap:6px;">
-                <div class="result-item"><span class="label">👤 الاسم</span><span class="value">${data.name}</span></div>
-                <div class="result-item"><span class="label">🪪 البطاقة</span><span class="value">${data.national_id}</span></div>
-                <div class="result-item"><span class="label">📱 الجوال</span><span class="value">${data.phone}</span></div>
-                <div class="result-item"><span class="label">📍 محافظة الميلاد</span><span class="value">${data.governorate || 'غير معروف'}</span></div>
-                <div class="result-item"><span class="label">📍 محافظة التطوع</span><span class="value">${data.volunteer_governorate || 'غير محدد'}</span></div>
+                <div class="result-item"><span class="label">👤 الاسم</span><span class="value">${escapeHTML(data.name)}</span></div>
+                <div class="result-item"><span class="label">🪪 البطاقة</span><span class="value">${escapeHTML(data.national_id)}</span></div>
+                <div class="result-item"><span class="label">📱 الجوال</span><span class="value">${escapeHTML(data.phone)}</span></div>
+                <div class="result-item"><span class="label">📍 محافظة الميلاد</span><span class="value">${escapeHTML(data.birth_governorate || 'غير معروف')}</span></div>
+                <div class="result-item"><span class="label">📍 محافظة التطوع</span><span class="value">${escapeHTML(data.volunteer_governorate || 'غير محدد')}</span></div>
                 <div class="result-item"><span class="label">🎂 العمر</span><span class="value">${data.age || 'غير محدد'} سنة</span></div>
-                <div class="result-item"><span class="label">💬 الدافع</span><span class="value">${data.motivation || 'غير متوفر'}</span></div>
+                <div class="result-item"><span class="label">💬 الدافع</span><span class="value">${escapeHTML(data.motivation || 'غير متوفر')}</span></div>
                 <div class="result-item"><span class="label">📌 الحالة</span><span class="value"><span class="status-badge ${data.status_raw}">${data.status}</span></span></div>
-                <div class="result-item"><span class="label">📅 موعد المقابلة</span><span class="value">${data.interview_date}</span></div>
-                <div class="result-item"><span class="label">📝 ملاحظات</span><span class="value">${data.notes}</span></div>
+                <div class="result-item"><span class="label">📅 موعد المقابلة</span><span class="value">${escapeHTML(data.interview_date||'لم يحدد')}</span></div>
+                <div class="result-item"><span class="label">📝 ملاحظات</span><span class="value">${escapeHTML(data.admin_notes||'لا توجد ملاحظات')}</span></div>
             </div>
             <div class="flex mt-2">
                 ${data.id_image ? `<a href="?download=${encodeURIComponent(data.id_image)}" class="btn btn-sm btn-outline"><i class="fas fa-image"></i> البطاقة</a>` : ''}
@@ -1491,7 +1490,7 @@ function sendChat() {
     if (!msg) return;
     
     const body = document.getElementById('chatBody');
-    body.innerHTML += `<div class="msg user">${msg}</div>`;
+    body.innerHTML += `<div class="msg user">${escapeHTML(msg)}</div>`;
     input.value = '';
     body.scrollTop = body.scrollHeight;
     
