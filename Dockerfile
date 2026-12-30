@@ -1,11 +1,11 @@
 FROM php:8.4-fpm
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends nginx \
+    && apt-get install -y --no-install-recommends nginx libonig-dev \
     && rm -rf /var/lib/apt/lists/* \
-    && docker-php-ext-install mysqli \
+    && docker-php-ext-install mysqli mbstring opcache \
     && printf '[www]\nclear_env = no\n' > /usr/local/etc/php-fpm.d/zz-mesh.conf \
-    && printf 'upload_max_filesize=10M\npost_max_size=12M\nmax_file_uploads=5\nexpose_php=Off\ndisplay_errors=Off\nlog_errors=On\n' > /usr/local/etc/php/conf.d/mesh.ini
+    && printf 'upload_max_filesize=10M\npost_max_size=12M\nmax_file_uploads=5\nmemory_limit=128M\nmax_execution_time=60\nexpose_php=Off\ndisplay_errors=Off\nlog_errors=On\nopcache.enable=1\nopcache.memory_consumption=96\nopcache.max_accelerated_files=10000\nopcache.validate_timestamps=1\n' > /usr/local/etc/php/conf.d/mesh.ini
 
 WORKDIR /var/www/html
 COPY api/ /var/www/html/
