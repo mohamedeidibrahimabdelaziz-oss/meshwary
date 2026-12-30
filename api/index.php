@@ -16,7 +16,12 @@ function getDB() {
     $name = getenv('MYSQLDATABASE') ?: getenv('DB_NAME') ?: 'mashwary_volunteers';
     $port = (int)(getenv('MYSQLPORT') ?: getenv('DB_PORT') ?: 3306);
     try {
-        $conn = new mysqli($host, $user, $pass, $name, $port);
+        if ($host === '' || $user === '' || $name === '' || $port < 1 || $port > 65535) {
+            throw new RuntimeException('Invalid database configuration');
+        }
+        $conn = mysqli_init();
+        $conn->options(MYSQLI_OPT_CONNECT_TIMEOUT, 5);
+        $conn->real_connect($host, $user, $pass, $name, $port);
         $conn->set_charset('utf8mb4');
         return $conn;
     } catch (Throwable $e) {
@@ -396,9 +401,13 @@ if (isset($_POST['action'])) {
     
     // تصدير PDF
     if ($_POST['action'] == 'export_pdf') {
-        $id = $_POST['id'];
-        $result = $conn->query("SELECT * FROM volunteers WHERE id = $id");
-        $data = $result->fetch_assoc();
+        $id = filter_var($_POST['id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if (!$id) { echo json_encode(['success' => false, 'message' => 'معرّف الطلب غير صحيح'], JSON_UNESCAPED_UNICODE); exit; }
+        $stmt = $conn->prepare("SELECT * FROM volunteers WHERE id = ? LIMIT 1");
+        $stmt->bind_param('i', $id);
+        $stmt->execute();
+        $data = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
         if ($data) {
             $data['age'] = calculateAge($data['national_id']);
             $data['gender'] = extractGender($data['national_id']);
@@ -480,6 +489,7 @@ if (isset($_GET['admin']) && !isLoggedIn()) {
 <head><meta charset="UTF-8"><title>تسجيل الدخول</title>
 <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+<link rel="stylesheet" href="/assets/mesh-2027.css?v=20261231">
 <style>
 *{margin:0;padding:0;box-sizing:border-box;font-family:'Tajawal',sans-serif;}
 body{background:linear-gradient(135deg,#0284c7,#0369a1);display:flex;justify-content:center;align-items:center;min-height:100vh;}
