@@ -92,10 +92,15 @@ function installDatabase() {
     ];
     foreach ($tables as $sql) $conn->query($sql);
     $adminUser=getenv('INITIAL_ADMIN_USERNAME') ?: ''; $adminPass=getenv('INITIAL_ADMIN_PASSWORD') ?: '';
-    if($adminUser!=='' && strlen($adminPass)>=14 && (int)$conn->query("SELECT COUNT(*) c FROM admins")->fetch_assoc()['c']===0){
-        $hashed=password_hash($adminPass,PASSWORD_DEFAULT); $fullName='مدير المنصة'; $role='super_admin';
-        $stmt=$conn->prepare("INSERT INTO admins(username,password,full_name,role) VALUES(?,?,?,?)");
-        $stmt->bind_param('ssss',$adminUser,$hashed,$fullName,$role); $stmt->execute(); $stmt->close();
+    if($adminUser!=='' && strlen($adminPass)>=14){
+        $existing=$conn->query("SELECT id,password FROM admins WHERE username='admin' LIMIT 1")->fetch_assoc();
+        if($existing && password_verify('admin123',$existing['password'])){
+            $hashed=password_hash($adminPass,PASSWORD_DEFAULT);$fullName='مدير المنصة';$role='super_admin';$id=(int)$existing['id'];
+            $stmt=$conn->prepare("UPDATE admins SET username=?,password=?,full_name=?,role=? WHERE id=?");$stmt->bind_param('ssssi',$adminUser,$hashed,$fullName,$role,$id);$stmt->execute();$stmt->close();
+        } elseif((int)$conn->query("SELECT COUNT(*) c FROM admins")->fetch_assoc()['c']===0){
+            $hashed=password_hash($adminPass,PASSWORD_DEFAULT);$fullName='مدير المنصة';$role='super_admin';
+            $stmt=$conn->prepare("INSERT INTO admins(username,password,full_name,role) VALUES(?,?,?,?)");$stmt->bind_param('ssss',$adminUser,$hashed,$fullName,$role);$stmt->execute();$stmt->close();
+        }
     }
     $dirs = ['uploads', 'uploads/id_images', 'uploads/cv_files', 'exports'];
     foreach ($dirs as $dir) if (!is_dir($dir)) @mkdir($dir, 0775, true);
@@ -232,7 +237,7 @@ if (isset($_POST['action'])) {
       $rs=$conn->query("SELECT e.*,(SELECT COUNT(*) FROM attendance a WHERE a.event_id=e.id) attendee_count FROM events e ORDER BY e.starts_at DESC LIMIT 100");echo json_encode($rs->fetch_all(MYSQLI_ASSOC),JSON_UNESCAPED_UNICODE);exit;
     }
     if($_POST['action']==='create_event'){
-      requireRole(['super_admin','admin']);$title=trim($_POST['title']??'');$desc=trim($_POST['description']??'');$gov=trim($_POST['governorate']??'');$loc=trim($_POST['location']??'');$start=trim($_POST['starts_at']??'');$end=trim($_POST['ends_at']??'');$cap=max(0,(int)($_POST['capacity']??0));
+      requireRole(['super_admin','admin']);$title=trim($_POST['title']??'');$desc=trim($_POST['description']??'');$gov=trim($_POST['governorate']??'');$loc=trim($_POST['location']??'');$start=str_replace('T',' ',trim($_POST['starts_at']??''));$end=trim($_POST['ends_at']??'');$end=$end!==''?str_replace('T',' ',$end):null;$cap=max(0,(int)($_POST['capacity']??0));
       if($title===''||$start===''){echo json_encode(['success'=>false,'message'=>'اسم الفعالية وتاريخها مطلوبان']);exit;}
       $admin=(int)$_SESSION['admin_id'];$st=$conn->prepare("INSERT INTO events(title,description,governorate,location,starts_at,ends_at,capacity,created_by) VALUES(?,?,?,?,?,?,?,?)");$st->bind_param('ssssssii',$title,$desc,$gov,$loc,$start,$end,$cap,$admin);$st->execute();echo json_encode(['success'=>true]);exit;
     }
@@ -309,9 +314,10 @@ if (isset($_POST['action'])) {
     
     // جدولة مقابلة
     if ($_POST['action'] == 'schedule_interview') {
-        $id = $_POST['id']; $date = $_POST['interview_date']; $notes = $_POST['notes'] ?? '';
-        $conn->query("UPDATE volunteers SET status = 'interview', interview_date = '$date', interview_notes = '$notes' WHERE id = $id");
-        $conn->query("INSERT INTO interviews (volunteer_id, admin_id, interview_date, notes) VALUES ($id, {$_SESSION['admin_id']}, '$date', '$notes')");
+        requireRole(['super_admin','admin']);$id=(int)($_POST['id']??0);$date=$_POST['interview_date']??'';$notes=trim($_POST['notes']??'');
+        $dt=DateTime::createFromFormat('Y-m-d\\TH:i',$date);if(!$dt){echo json_encode(['success'=>false,'message'=>'موعد غير صحيح']);exit;}$sqlDate=$dt->format('Y-m-d H:i:s');
+        $st=$conn->prepare("UPDATE volunteers SET status='interview',interview_date=?,interview_notes=? WHERE id=?");$st->bind_param('ssi',$sqlDate,$notes,$id);$st->execute();
+        $admin=(int)$_SESSION['admin_id'];$ins=$conn->prepare("INSERT INTO interviews(volunteer_id,admin_id,interview_date,notes) VALUES(?,?,?,?)");$ins->bind_param('iiss',$id,$admin,$sqlDate,$notes);$ins->execute();
         echo json_encode(['success' => true]);
         exit;
     }
@@ -327,12 +333,9 @@ if (isset($_POST['action'])) {
     
     // إضافة مشرف
     if ($_POST['action'] == 'add_admin') {
-        $username = $_POST['username'];
-        $password = password_hash($_POST['password'], PASSWORD_DEFAULT);
-        $full_name = $_POST['full_name'];
-        $role = $_POST['role'] ?? 'viewer';
-        $conn->query("INSERT INTO admins (username, password, full_name, role) VALUES ('$username', '$password', '$full_name', '$role')");
-        echo json_encode(['success' => true]);
+        requireRole(['super_admin']);$username=trim($_POST['username']??'');$plain=$_POST['password']??'';$full=trim($_POST['full_name']??'');$role=$_POST['role']??'viewer';
+        if(!preg_match('/^[a-zA-Z0-9_.-]{4,40}$/',$username)||strlen($plain)<12||!in_array($role,['admin','viewer','ambassador'],true)){echo json_encode(['success'=>false,'message'=>'بيانات المشرف غير صحيحة']);exit;}
+        $hash=password_hash($plain,PASSWORD_DEFAULT);$st=$conn->prepare("INSERT INTO admins(username,password,full_name,role) VALUES(?,?,?,?)");$st->bind_param('ssss',$username,$hash,$full,$role);$st->execute();echo json_encode(['success'=>true]);
         exit;
     }
     
@@ -416,9 +419,9 @@ if (isset($_POST['action'])) {
     // إعدادات الموقع
     if ($_POST['action'] == 'update_settings') {
         $settings = json_decode($_POST['settings'], true);
-        foreach ($settings as $key => $value) {
-            $conn->query("INSERT INTO site_settings (setting_key, setting_value) VALUES ('$key', '$value') ON DUPLICATE KEY UPDATE setting_value = '$value'");
-        }
+        requireRole(['super_admin']);if(!is_array($settings)){echo json_encode(['success'=>false]);exit;}
+        $st=$conn->prepare("INSERT INTO site_settings(setting_key,setting_value) VALUES(?,?) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)");
+        foreach($settings as $key=>$value){$key=(string)$key;$value=(string)$value;$st->bind_param('ss',$key,$value);$st->execute();}
         echo json_encode(['success' => true]);
         exit;
     }
@@ -436,6 +439,7 @@ if (isset($_POST['action'])) {
 
 // ====== تسجيل الدخول ======
 if (isset($_POST['login'])) {
+    if (!hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'] ?? '')) { http_response_code(419); exit('انتهت صلاحية النموذج، حدّث الصفحة.'); }
     $conn = getDB();
     $stmt = $conn->prepare("SELECT * FROM admins WHERE username = ?");
     $stmt->bind_param("s", $_POST['username']);
