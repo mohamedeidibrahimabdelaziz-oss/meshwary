@@ -2,7 +2,7 @@ name: Foundation quality
 
 on:
   push:
-    branches: ["mvp/**"]
+    branches: ["main", "mvp/**", "fix/**"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
@@ -26,6 +26,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: pnpm
       - run: pnpm install --no-frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
