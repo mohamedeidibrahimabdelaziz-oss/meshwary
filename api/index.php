@@ -489,7 +489,6 @@ if (isset($_GET['admin']) && !isLoggedIn()) {
 <head><meta charset="UTF-8"><title>تسجيل الدخول</title>
 <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
-<link rel="stylesheet" href="/assets/mesh-2027.css?v=20261231">
 <style>
 *{margin:0;padding:0;box-sizing:border-box;font-family:'Tajawal',sans-serif;}
 body{background:linear-gradient(135deg,#0284c7,#0369a1);display:flex;justify-content:center;align-items:center;min-height:100vh;}
@@ -505,6 +504,7 @@ input:focus{border-color:#0284c7;outline:none;box-shadow:0 0 0 3px rgba(2,132,19
 .error{background:#fef2f2;color:#dc2626;padding:10px;border-radius:10px;margin-bottom:15px;border-right:4px solid #dc2626;}
 .toggle-password{cursor:pointer;position:relative;float:left;margin-top:-38px;margin-left:12px;color:#94a3b8;}
 </style>
+    <link rel="stylesheet" href="/assets/mesh-2027.css?v=20261231">
 </head>
 <body>
 <div class="login-box">
