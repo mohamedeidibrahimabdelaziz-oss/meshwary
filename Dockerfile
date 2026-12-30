@@ -1,7 +1,7 @@
 FROM php:8.4-apache
 
 RUN docker-php-ext-install mysqli \
-    && (a2dismod mpm_event mpm_worker || true) \
+    && rm -f /etc/apache2/mods-enabled/mpm_event.* /etc/apache2/mods-enabled/mpm_worker.* /etc/apache2/mods-enabled/mpm_prefork.* \
     && a2enmod mpm_prefork rewrite headers \
     && printf 'upload_max_filesize=10M\\npost_max_size=12M\\nmax_file_uploads=5\\nexpose_php=Off\\ndisplay_errors=Off\\nlog_errors=On\\n' > /usr/local/etc/php/conf.d/mesh.ini
 
