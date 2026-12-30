@@ -735,6 +735,9 @@ tr:last-child td{border-bottom:0}
  .login-box p,.text-muted{color:var(--mw-muted)}
 }
 </style>
+    <link rel="stylesheet" href="/assets/mesh-2027.css?v=20261231">
+    <meta name="theme-color" content="#12384b">
+    <meta name="csrf-token" content="<?= htmlspecialchars($_SESSION['csrf_token'], ENT_QUOTES, 'UTF-8') ?>">
 </head>
 <body>
 
@@ -756,6 +759,7 @@ tr:last-child td{border-bottom:0}
             <?php else: ?>
                 <a href="?admin=true" class="btn btn-sm"><i class="fas fa-lock"></i> دخول</a>
             <?php endif; ?>
+            <button type="button" id="themeToggle" aria-label="تغيير المظهر" title="تغيير المظهر"><i class="fas fa-moon"></i></button>
         </div>
     </div>
 
@@ -1603,6 +1607,39 @@ function closeModal(id) {
 window.onclick = function(e) {
     if (e.target.classList.contains('modal')) e.target.style.display = 'none';
 };
+
+// Global request protection: attach the server-issued CSRF token to every POST request.
+const mwCsrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
+const mwNativeFetch = window.fetch.bind(window);
+window.fetch = (resource, options = {}) => {
+  const method = String(options.method || 'GET').toUpperCase();
+  if (method !== 'POST') return mwNativeFetch(resource, options);
+  const headers = new Headers(options.headers || {});
+  if (mwCsrfToken) headers.set('X-CSRF-Token', mwCsrfToken);
+  return mwNativeFetch(resource, { ...options, headers });
+};
+
+// Persistent light/dark appearance preference.
+(function initMeshwaryTheme(){
+  const root = document.documentElement;
+  const button = document.getElementById('themeToggle');
+  if (!button) return;
+  let saved = 'light';
+  try { saved = localStorage.getItem('mesh-theme') || 'light'; } catch (_) {}
+  root.dataset.theme = saved === 'dark' ? 'dark' : 'light';
+  const paint = () => {
+    const dark = root.dataset.theme === 'dark';
+    button.innerHTML = dark ? '<i class="fas fa-sun"></i>' : '<i class="fas fa-moon"></i>';
+    button.setAttribute('aria-label', dark ? 'تفعيل الوضع الفاتح' : 'تفعيل الوضع الداكن');
+    button.title = dark ? 'الوضع الفاتح' : 'الوضع الداكن';
+  };
+  button.addEventListener('click', () => {
+    root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('mesh-theme', root.dataset.theme); } catch (_) {}
+    paint();
+  });
+  paint();
+})();
 
 // ====== التحميل الأولي ======
 renderGuide();
