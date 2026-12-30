@@ -1,0 +1,1 @@
+export type ServiceHealth = { status: "ok" | "degraded" | "unavailable"; service: string };
