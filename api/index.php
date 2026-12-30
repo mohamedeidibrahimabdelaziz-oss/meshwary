@@ -223,6 +223,10 @@ if (isset($_POST['action'])) {
         exit;
     }
     
+    if($_POST['action']==='get_public_announcements'){
+        $rs=$conn->query("SELECT title,body,created_at FROM notifications WHERE audience='all' ORDER BY created_at DESC LIMIT 8");
+        echo json_encode($rs->fetch_all(MYSQLI_ASSOC),JSON_UNESCAPED_UNICODE);exit;
+    }
     // ====== إجراءات لوحة التحكم ======
     if (!isLoggedIn()) {
         echo json_encode(['error' => 'غير مصرح']);
@@ -293,7 +297,10 @@ if (isset($_POST['action'])) {
             'interview' => $conn->query("SELECT COUNT(*) as c FROM volunteers WHERE status='interview'")->fetch_assoc()['c'],
             'accepted' => $conn->query("SELECT COUNT(*) as c FROM volunteers WHERE status='accepted'")->fetch_assoc()['c'],
             'rejected' => $conn->query("SELECT COUNT(*) as c FROM volunteers WHERE status='rejected'")->fetch_assoc()['c'],
-            'male' => 0, 'female' => 0
+            'male' => 0, 'female' => 0,
+            'hours' => (float)$conn->query("SELECT COALESCE(SUM(hours),0) h FROM attendance")->fetch_assoc()['h'],
+            'events' => (int)$conn->query("SELECT COUNT(*) c FROM events")->fetch_assoc()['c'],
+            'attended' => (int)$conn->query("SELECT COUNT(*) c FROM attendance WHERE status='completed'")->fetch_assoc()['c']
         ];
         $result = $conn->query("SELECT national_id FROM volunteers");
         while ($row = $result->fetch_assoc()) {
@@ -694,6 +701,7 @@ body{background:radial-gradient(circle at 10% 0%,#e2f1f1 0,transparent 28%),#f4f
             <button class="btn btn-sm btn-outline" onclick="showSection('guide')"><i class="fas fa-book-open"></i> الدليل</button>
             <button class="btn btn-sm" onclick="showSection('register')"><i class="fas fa-user-plus"></i> تسجيل</button>
             <button class="btn btn-sm btn-orange" onclick="showSection('track')"><i class="fas fa-search"></i> تتبع</button>
+            <button class="btn btn-sm btn-outline" onclick="showSection('news')"><i class="fas fa-bullhorn"></i> الإعلانات</button>
             <?php if (isLoggedIn()): ?>
                 <button class="btn btn-sm" onclick="showSection('admin')"><i class="fas fa-user-cog"></i> لوحة التحكم</button>
                 <a href="?logout=1&token=<?= urlencode($_SESSION['csrf_token']) ?>" class="btn btn-sm btn-red"><i class="fas fa-sign-out-alt"></i> خروج</a>
@@ -782,6 +790,14 @@ body{background:radial-gradient(circle at 10% 0%,#e2f1f1 0,transparent 28%),#f4f
         </div>
     </div>
 
+    <div id="section-news" class="section">
+        <div class="form-card">
+            <h2 style="color:#164258;margin-bottom:8px;"><i class="fas fa-bullhorn"></i> إعلانات مشواري</h2>
+            <p class="text-muted">آخر التنبيهات والإعلانات العامة للمتطوعين والسفراء.</p>
+            <div id="publicNewsList" class="events-list"><p class="text-muted">جاري تحميل الإعلانات...</p></div>
+        </div>
+    </div>
+
     <!-- ====== SECTION: ADMIN (لوحة التحكم الجديدة) ====== -->
     <?php if (isLoggedIn()): ?>
     <div id="section-admin" class="section dashboard active">
@@ -823,10 +839,11 @@ body{background:radial-gradient(circle at 10% 0%,#e2f1f1 0,transparent 28%),#f4f
                 <div class="label">ذكور</div>
             </div>
             <div class="stat-card" style="border-top:3px solid #ec4899;" onclick="filterBy('')">
-                <span class="icon">👩</span>
-                <div class="number" id="statFemale">0</div>
-                <div class="label">إناث</div>
+                <span class="icon">👩</span><div class="number" id="statFemale">0</div><div class="label">إناث</div>
             </div>
+            <div class="stat-card info"><span class="icon">⏱️</span><div class="number" id="statHours">0</div><div class="label">ساعات تطوع موثقة</div></div>
+            <div class="stat-card primary"><span class="icon">📅</span><div class="number" id="statEvents">0</div><div class="label">الفعاليات</div></div>
+            <div class="stat-card success"><span class="icon">🤝</span><div class="number" id="statAttendance">0</div><div class="label">حالات حضور مكتملة</div></div>
         </div>
         
         <!-- شريط الأدوات -->
@@ -1023,7 +1040,8 @@ function renderGuide() {
     document.getElementById('prevStep').disabled = currentStep===0;
     document.getElementById('nextStep').disabled = currentStep===steps.length-1;
 }
-window.goStep = (i) => { if(i>=0 && i<steps.length) { currentStep=i; renderGuide(); } };
+window.goStep = (i) => { if(i>=0 && i<steps.length) { currentStep=i; renderGuide();
+loadPublicAnnouncements(); } };
 document.getElementById('prevStep').addEventListener('click', ()=>{ if(currentStep>0) { currentStep--; renderGuide(); } });
 document.getElementById('nextStep').addEventListener('click', ()=>{ if(currentStep<steps.length-1) { currentStep++; renderGuide(); } });
 
@@ -1160,6 +1178,9 @@ function loadStats() {
         document.getElementById('statRejected').textContent = data.rejected || 0;
         document.getElementById('statMale').textContent = data.male || 0;
         document.getElementById('statFemale').textContent = data.female || 0;
+        document.getElementById('statHours').textContent = Number(data.hours || 0).toFixed(1);
+        document.getElementById('statEvents').textContent = data.events || 0;
+        document.getElementById('statAttendance').textContent = data.attended || 0;
     });
 }
 
@@ -1506,6 +1527,13 @@ function sendChat() {
     });
 }
 
+function loadPublicAnnouncements(){
+ const el=document.getElementById('publicNewsList');if(!el)return;
+ const fd=new FormData();fd.append('action','get_public_announcements');
+ fetch(location.href,{method:'POST',body:fd}).then(r=>r.json()).then(items=>{
+  el.innerHTML=items.length?items.map(n=>`<article class="event-row"><div><strong>${escapeHTML(n.title)}</strong><small>${escapeHTML(n.body||'')}</small><small>${escapeHTML(n.created_at)}</small></div></article>`).join(''):'<p class="text-muted">لا توجد إعلانات عامة حالياً.</p>';
+ }).catch(()=>{el.textContent='تعذر تحميل الإعلانات الآن.';});
+}
 async function servicePost(action,fields={}){const fd=new FormData();fd.append('action',action);Object.entries(fields).forEach(([k,v])=>fd.append(k,v??''));const r=await fetch(location.href,{method:'POST',body:fd});return r.json();}
 function loadDigitalServices(){
  servicePost('get_events').then(items=>{const list=document.getElementById('eventsList'),sel=document.getElementById('attendanceEvent');if(!list||!sel)return;list.innerHTML=items.length?items.map(e=>`<div class="event-row"><div><strong>${escapeHTML(e.title)}</strong><small>${escapeHTML(e.governorate||'')} · ${escapeHTML(e.location||'')} · ${escapeHTML(e.starts_at)}</small></div><span class="services-chip">${e.attendee_count} مشارك</span></div>`).join(''):'<p class="text-muted">لا توجد فعاليات بعد.</p>';sel.innerHTML='<option value="">اختر الفعالية</option>'+items.map(e=>`<option value="${e.id}">${escapeHTML(e.title)}</option>`).join('');});
