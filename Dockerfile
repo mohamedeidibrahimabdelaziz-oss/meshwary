@@ -9,8 +9,10 @@ RUN apt-get update \
 
 WORKDIR /var/www/html
 COPY api/ /var/www/html/
-COPY nginx.conf /etc/nginx/sites-enabled/default
+RUN rm -f /etc/nginx/sites-enabled/default
+COPY nginx.conf /etc/nginx/conf.d/default.conf
 RUN php -l /var/www/html/index.php \
+    && nginx -t \
     && mkdir -p /var/www/private_uploads \
     && chown -R www-data:www-data /var/www/html /var/www/private_uploads
 
