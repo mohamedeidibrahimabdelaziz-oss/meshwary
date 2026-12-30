@@ -15,8 +15,7 @@ COPY nginx-main.conf /etc/nginx/nginx.conf
 RUN rm -rf /etc/nginx/sites-enabled /etc/nginx/sites-available \
     && mkdir -p /var/cache/nginx/client_temp /var/cache/nginx/proxy_temp /var/cache/nginx/fastcgi_temp /var/cache/nginx/uwsgi_temp /var/cache/nginx/scgi_temp /var/www/private_uploads \
     && php-fpm -t \
-    && php -l /var/www/html/index.php \
-    && php -l /var/www/html/health.php \
+    && find /var/www/html -type f -name '*.php' -print0 | xargs -0 -r -n1 php -l \
     && nginx -t \
     && chown -R www-data:www-data /var/www/html /var/www/private_uploads /var/cache/nginx
 
