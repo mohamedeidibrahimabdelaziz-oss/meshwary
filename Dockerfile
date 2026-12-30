@@ -4,6 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends nginx \
     && rm -rf /var/lib/apt/lists/* \
     && docker-php-ext-install mysqli \
+    && sed -i 's/^;*clear_env = yes/clear_env = no/' /usr/local/etc/php-fpm.d/www.conf \
     && printf 'upload_max_filesize=10M\\npost_max_size=12M\\nmax_file_uploads=5\\nexpose_php=Off\\ndisplay_errors=Off\\nlog_errors=On\\n' > /usr/local/etc/php/conf.d/mesh.ini
 
 WORKDIR /var/www/html
