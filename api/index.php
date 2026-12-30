@@ -128,7 +128,7 @@ function savePrivateUpload(string $field,array $mimes,int $max,string $folder):s
 // ====== دوال المساعدة ======
 function isLoggedIn() { return isset($_SESSION['admin_id']); }
 function generateTrackingCode() {
-    return 'MW-' . date('Y') . '-' . strtoupper(substr(uniqid(), -6));
+    return 'MW-' . date('Y') . '-' . strtoupper(bin2hex(random_bytes(5)));
 }
 
 function calculateAge($national_id) {
@@ -1099,8 +1099,7 @@ document.getElementById('regForm').addEventListener('submit', function(e) {
             result.innerHTML = `
                 <strong>✅ تم التسجيل بنجاح!</strong><br>
                 📋 رقم التتبع: <strong style="color:#0284c7;font-size:18px;">${data.tracking_code}</strong><br>
-                🪪 الرقم القومي: ${data.national_id}<br>
-                📌 سيتم التواصل معك قريباً.
+                📌 احتفظ برقم التتبع لمتابعة حالة الطلب. لا تشارك مستنداتك أو رقمك القومي عبر روابط عامة.
             `;
             document.getElementById('regForm').reset();
             document.getElementById('dob_display').value = '';
@@ -1131,7 +1130,6 @@ document.getElementById('trackBtn').addEventListener('click', function() {
             result.className = 'result-box';
             result.innerHTML = `
                 <div style="display:grid;gap:6px;">
-                    <div class="result-item"><span class="label">👤 الاسم</span><span class="value">${data.name}</span></div>
                     <div class="result-item"><span class="label">👤 مقدم الطلب</span><span class="value">${escapeHTML(data.name)}</span></div>
                     <div class="result-item"><span class="label">📌 الحالة</span><span class="value"><span class="badge badge-${escapeHTML(data.status_raw)}">${escapeHTML(data.status)}</span></span></div>
                     <div class="result-item"><span class="label">📅 موعد المقابلة</span><span class="value">${escapeHTML(data.interview_date)}</span></div>
