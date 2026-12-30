@@ -7,6 +7,7 @@ RUN docker-php-ext-install mysqli \
 
 WORKDIR /var/www/html
 COPY api/ /var/www/html/
+RUN php -l /var/www/html/index.php
 
 RUN mkdir -p /var/www/private_uploads \
     && printf '%s\\n' \
